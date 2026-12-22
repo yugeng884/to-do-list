@@ -16,7 +16,22 @@ export enum SortMode {
   Manual = 1
 }
 
+export interface Step { title: string; done: boolean; }
+export interface Removed { task: Todo; at: number; }
+export interface Habit { id: string; title: string; target: number; dates: number[]; }
+export interface Memo { id: string; text: string; at: number; linked?: string; }
+export interface Session { task: string; at: number; minutes: number; title: string; }
+export interface CategoryStyle { id: number; name: string; icon: string; color: string; }
 export interface Todo {
+  attachments?: string[];
+  reminderMinutes?: number;
+  pinned?: boolean;
+  starred?: boolean;
+  budget?: number;
+  steps?: Step[];
+  repeat?: number;
+  anchorDay?: number;
+  previousId?: string;
   id: string;
   title: string;
   note: string;
@@ -65,6 +80,9 @@ export function createTodo(title: string, orderIndex: number): Todo {
 export function normalizeTodo(raw: Todo): Todo {
   return {
     id: raw.id,
+    attachments: raw.attachments, reminderMinutes: raw.reminderMinutes,
+    pinned: raw.pinned, starred: raw.starred, budget: raw.budget,
+    steps: raw.steps ?? [], repeat: raw.repeat ?? 0, anchorDay: raw.anchorDay, previousId: raw.previousId,
     title: raw.title ? raw.title : '',
     note: raw.note ? raw.note : '',
     done: raw.done ? raw.done : false,
@@ -84,6 +102,9 @@ export function normalizeTodo(raw: Todo): Todo {
 export function withDone(item: Todo, done: boolean): Todo {
   return {
     id: item.id,
+    attachments: item.attachments, reminderMinutes: item.reminderMinutes,
+    pinned: item.pinned, starred: item.starred, budget: item.budget,
+    steps: item.steps, repeat: item.repeat, anchorDay: item.anchorDay, previousId: item.previousId,
     title: item.title,
     note: item.note,
     done: done,
@@ -103,6 +124,9 @@ export function withDone(item: Todo, done: boolean): Todo {
 export function withOrder(item: Todo, orderIndex: number): Todo {
   return {
     id: item.id,
+    attachments: item.attachments, reminderMinutes: item.reminderMinutes,
+    pinned: item.pinned, starred: item.starred, budget: item.budget,
+    steps: item.steps, repeat: item.repeat, anchorDay: item.anchorDay, previousId: item.previousId,
     title: item.title,
     note: item.note,
     done: item.done,
@@ -122,6 +146,9 @@ export function withOrder(item: Todo, orderIndex: number): Todo {
 export function withEdited(item: Todo, title: string, priority: Priority, bgImage: string, dueAt: number, category: number): Todo {
   return {
     id: item.id,
+    attachments: item.attachments, reminderMinutes: item.reminderMinutes,
+    pinned: item.pinned, starred: item.starred, budget: item.budget,
+    steps: item.steps, repeat: item.repeat, anchorDay: item.anchorDay, previousId: item.previousId,
     title: title,
     note: item.note,
     done: item.done,
@@ -135,6 +162,45 @@ export function withEdited(item: Todo, title: string, priority: Priority, bgImag
     dueAt: dueAt,
     category: category
   };
+}
+
+// Each completion advances one calendar period. Preserve the intended month day across short months.
+export function nextOccurrence(item: Todo, order: number, now: number): Todo {
+  const date: Date = new Date(item.dueAt || now);
+  const anchor: number = item.anchorDay || date.getDate();
+  if (item.repeat === 3) {
+    date.setDate(1);
+    date.setMonth(date.getMonth() + 1);
+    date.setDate(Math.min(anchor, new Date(date.getFullYear(), date.getMonth() + 1, 0).getDate()));
+  } else {
+    date.setDate(date.getDate() + (item.repeat === 2 ? 7 : 1));
+  }
+  if (!item.dueAt) { date.setHours(23, 59, 59, 0); }
+  const next: Todo = makeTodo(item.title, order, item.priority, now);
+  next.category = item.category;
+  next.attachments = item.attachments?.slice();
+  next.reminderMinutes = item.reminderMinutes;
+  next.pinned = item.pinned;
+  next.starred = item.starred;
+  next.budget = item.budget;
+  next.note = item.note;
+  next.tagIds = item.tagIds.slice();
+  next.dueAt = date.getTime();
+  next.anchorDay = anchor;
+  next.repeat = item.repeat;
+  next.previousId = item.id;
+  next.steps = (item.steps ?? []).map((s: Step): Step => { return { title: s.title, done: false }; });
+  return next;
+}
+
+export function completionCounts(items: Todo[], dates: number[]): number[] {
+  const counts: number[] = dates.map(() => 0);
+  items.forEach((t: Todo) => {
+    if (!t.done || t.completedAt <= 0) { return; }
+    const index: number = dates.indexOf(dayStartOf(t.completedAt));
+    if (index >= 0) { counts[index]++; }
+  });
+  return counts;
 }
 
 // ---------------- 截止时间相关 ----------------

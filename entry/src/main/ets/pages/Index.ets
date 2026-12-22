@@ -1,7 +1,9 @@
+import { TaskExtras } from '../components/TaskExtras';
+import { syncTaskServices, clearTaskListener, setFocusAlarm } from '../service/TaskServices';
 import { common, ConfigurationConstant } from '@kit.AbilityKit';
 import { pasteboard } from '@kit.BasicServicesKit';
 import {
-  Todo, Priority, SortMode,
+  Todo, Priority, SortMode, Removed, Habit, Memo, Session, normalizeTodo, Step, CategoryStyle, nextOccurrence, completionCounts,
   createTodo, makeTodo, withDone, withOrder, withEdited,
   dueText, daysLeft, effectivePriority, dueAtInDays
 } from '../model/Todo';
@@ -58,6 +60,260 @@ interface TitlePart {
 @Component
 struct Index {
   @State todos: Todo[] = [];
+  @State chartDay: number = 0;
+  @State peekId: string = '';
+  @State cheer: string = '';
+  @State pulse: number = 1;
+  private cheerTimer: number = -1;
+  private pulseTimer: number = -1;
+  private celebrate(text: string): void {
+    clearTimeout(this.cheerTimer);
+    this.getUIContext().animateTo({ duration: 180, curve: Curve.EaseOut }, () => { this.cheer = text; });
+    this.cheerTimer = setTimeout(() => {
+      this.getUIContext().animateTo({ duration: 230, curve: Curve.EaseOut }, () => { this.cheer = ''; });
+    }, 1550);
+  }
+
+  private bounce(): void {
+    clearTimeout(this.pulseTimer);
+    this.pulse = 1.08;
+    this.pulseTimer = setTimeout(() => { this.pulse = 1; }, 150);
+  }
+
+  private pickChartDay(ts: number): void {
+    this.chartDay = this.chartDay === ts ? 0 : ts;
+  }
+
+  private isDarkTone(c: string): boolean {
+    return ['#37474F','#1B1B1F','#263238','#12584F','#214781','#593D80','#802D57'].includes(c);
+  }
+
+  @State editAttachments: string[] = [];
+  @State editReminder: number = -1;
+  private widgetQueue: string[] = [];
+  @State draftBudget: string = '';
+  @State habitDraft: string = '';
+  @State habitTarget: number = 4;
+  @State memoDraft: string = '';
+  @State weekView: boolean = false;
+  @State weekOffset: number = 0;
+  @State chosenDate: number = 0;
+  @State draftNote: string = '';
+  @State draftPin: boolean = false;
+  @State draftStar: boolean = false;
+  @State pinClosed: boolean = false;
+  @State trash: Removed[] = [];
+  @State marked: string[] = [];
+  @State habits: Habit[] = [];
+  @State sessions: Session[] = [];
+  @State memos: Memo[] = [];
+  @State importText: string = '';
+  @State notice: string = '';
+
+  private snapshot(): Snapshot {
+    return { todos: this.todos, sortMode: this.sortMode, trash: this.trash, habits: this.habits, sessions: this.sessions, memos: this.memos };
+  }
+
+  private restore(ids: string[]): void {
+    const entries = this.trash.filter((r: Removed) => ids.includes(r.task.id) && !this.todos.some((t: Todo) => t.id === r.task.id));
+    this.todos = this.todos.concat(entries.map((r: Removed) => r.task));
+    this.trash = this.trash.filter((r: Removed) => !ids.includes(r.task.id));
+    this.lastDeleted = this.lastDeleted.filter((t: Todo) => !ids.includes(t.id));
+    this.undoVisible = this.lastDeleted.length > 0;
+    this.marked = [];
+    this.persist();
+  }
+
+  private emptyTrash(): void {
+    this.getUIContext().showAlertDialog({ title: '永久清空回收站？', message: '所有回收站任务将无法恢复。',
+      primaryButton: { value: '取消', action: () => {} }, secondaryButton: { value: '清空', action: () => {
+        clearTimeout(this.undoTimer);
+        this.trash = [];
+        this.marked = [];
+        this.lastDeleted = [];
+        this.undoVisible = false;
+        this.persist();
+      } } });
+  }
+
+  private importTasks(): void {
+    try {
+      const text = this.importText.trim();
+      const data: Todo[] = text.startsWith('[') ? JSON.parse(text) as Todo[] : (JSON.parse(text) as Snapshot).todos;
+      if (!Array.isArray(data)) { throw new Error('invalid'); }
+      const used: Set<string> = new Set<string>(this.todos.map((t: Todo) => t.id));
+      const incoming: Todo[] = [];
+      const recover: string[] = [];
+      for (const raw of data) {
+        if (!raw || typeof raw.id !== 'string' || !raw.id || typeof raw.title !== 'string' || !raw.title.trim() ||
+          (raw.note !== undefined && typeof raw.note !== 'string') || (raw.done !== undefined && typeof raw.done !== 'boolean') ||
+          (raw.steps !== undefined && (!Array.isArray(raw.steps) || !raw.steps.every((s: Step) => !!s && typeof s.title === 'string' && typeof s.done === 'boolean')))) {
+          throw new Error('invalid task');
+        }
+        if (used.has(raw.id)) { continue; }
+        used.add(raw.id);
+        if (this.trash.some((r: Removed) => r.task.id === raw.id)) { recover.push(raw.id); continue; }
+        const t = normalizeTodo(raw);
+        t.bgImage = '';
+        t.attachments = [];
+        t.reminderMinutes = -1;
+        if (![t.createdAt,t.updatedAt,t.completedAt,t.dueAt,t.orderIndex,t.priority,t.category,t.repeat ?? 0,t.budget ?? 0].every((v: number) => Number.isFinite(v)) ||
+          !Array.isArray(t.tagIds) || !t.tagIds.every((v: string) => typeof v === 'string')) { throw new Error('invalid data'); }
+        incoming.push(t);
+      }
+      if (!incoming.length && !recover.length) { this.notice = '没有新增任务，同 ID 不覆盖'; return; }
+      this.getUIContext().showAlertDialog({ title: '合并任务备份', message: '新增 ' + incoming.length + ' 项，恢复 ' + recover.length + ' 项。已有任务不覆盖，不导入外部媒体。',
+        primaryButton: { value: '取消', action: () => {} }, secondaryButton: { value: '合并', action: () => {
+          this.todos = this.todos.concat(incoming);
+          this.restore(recover);
+          this.importText = '';
+          this.notice = '已合并任务';
+        } } });
+    } catch (e) { this.notice = '备份格式错误，未导入任何任务'; }
+  }
+
+  private setFlag(item: Todo, pin: boolean): void {
+    this.todos = this.todos.map((t: Todo) => {
+      if (item.id !== t.id) { return t; }
+      const updated = withOrder(t, t.orderIndex);
+      if (pin) { updated.pinned = !t.pinned; this.pinClosed = false; } else { updated.starred = !t.starred; }
+      return updated;
+    });
+    this.persist();
+  }
+
+  @State draftSteps: Step[] = [];
+  @State stepName: string = '';
+  @State draftPeriod: number = 0;
+  @State expanded: string = '';
+  @State finishing: string[] = [];
+  @State styles: CategoryStyle[] = [];
+  @State customId: number = 1;
+  @State customName: string = '';
+  @State customIcon: string = '◆';
+  @State customColor: string = '#187967';
+  @State styleHint: string = '';
+  @State focusId: string = '';
+  @State seconds: number = 1500;
+  @State minutes: number = 25;
+  @State running: boolean = false;
+  private stopAt: number = 0;
+  private alarm: number = -1;
+  private periods: string[] = ['不重复', '每天', '每周', '每月'];
+  private icons: string[] = ['◆', '★', '✿', '●', '☀', '♥'];
+  private tones: string[] = ['#187967', '#3465BB', '#BF4A63', '#9452BA', '#B76622', '#4B7F2E'];
+
+  private setStyle(id: number): void {
+    this.customId = id;
+    const style = this.styles.find((s: CategoryStyle) => s.id === id);
+    this.customName = style ? style.name : this.catName(id);
+    this.customIcon = style ? style.icon : this.icons[0];
+    this.customColor = style ? style.color : this.tones[0];
+    this.styleHint = '';
+  }
+
+  private async commitStyle(reset: boolean): Promise<void> {
+    const name: string = this.customName.trim();
+    if (!reset && !name.length) { this.styleHint = '请输入名称'; return; }
+    const id: number = this.customId;
+    const values = this.styles.filter((s: CategoryStyle) => s.id !== id);
+    if (!reset) {
+      const style: CategoryStyle = { id: id, name: name, icon: this.customIcon, color: this.customColor };
+      values.push(style);
+    }
+    try {
+      await this.repo.saveStyles(values);
+      this.styles = values;
+      this.setStyle(id);
+      this.styleHint = reset ? '已恢复默认' : '已保存';
+    } catch (e) { this.styleHint = '无法保存，请重试'; }
+  }
+
+  private tick(): void {
+    this.seconds = Math.max(0, Math.ceil((this.stopAt - Date.now()) / 1000));
+    if (this.seconds === 0) {
+      clearInterval(this.alarm);
+      this.running = false;
+      if (this.minutes !== 5) {
+        const task = this.todos.find((t: Todo) => t.id === this.focusId);
+        const record: Session = { at: this.stopAt, task: task ? task.id : '', title: task ? task.title : '自由专注', minutes: this.minutes };
+        this.sessions = [record].concat(this.sessions);
+        this.persist();
+      }
+      try {
+        this.getUIContext().getPromptAction().showToast({ message: this.minutes === 5 ? '休息结束' : '本轮专注完成，休息一下吧' });
+      } catch (e) { console.warn('无法显示计时提示'); }
+    }
+  }
+
+  private resetTimer(minutes: number): void {
+    clearInterval(this.alarm);
+    setFocusAlarm(this.appContext, 0, false);
+    this.minutes = minutes;
+    this.seconds = minutes * 60;
+    this.running = false;
+  }
+
+  private toggleTimer(): void {
+    if (this.running) {
+      clearInterval(this.alarm);
+      this.running = false;
+      this.tick();
+      setFocusAlarm(this.appContext, 0, false);
+      return;
+    }
+    if (!this.seconds) { this.resetTimer(this.minutes); }
+    this.stopAt = Date.now() + this.seconds * 1000;
+    this.running = true;
+    setFocusAlarm(this.appContext, this.stopAt, this.minutes === 5);
+    this.alarm = setInterval(() => { this.tick(); }, 500);
+  }
+
+  aboutToDisappear(): void {
+    clearInterval(this.alarm);
+    this.appContext?.eventHub.off('widgetToggle');
+    clearTaskListener();
+    clearTimeout(this.navTimer);
+    clearTimeout(this.pulseTimer);
+    clearTimeout(this.cheerTimer);
+  }
+
+  private pushStep(): void {
+    if (!this.stepName.trim()) { return; }
+    const step: Step = { title: this.stepName.trim(), done: false };
+    this.draftSteps = this.draftSteps.concat([step]);
+    this.stepName = '';
+  }
+
+  private stepCount(item: Todo): number {
+    return (item.steps ?? []).filter((s: Step) => s.done).length;
+  }
+
+  private flipStep(id: string, i: number): void {
+    this.todos = this.todos.map((t: Todo) => {
+      if (t.id !== id) { return t; }
+      const updated = withOrder(t, t.orderIndex);
+      updated.steps = (t.steps ?? []).map((s: Step, n: number): Step => {
+        return { title: s.title, done: n === i ? !s.done : s.done };
+      });
+      return updated;
+    });
+    this.persist();
+  }
+
+  private edited(item: Todo, title: string): Todo {
+    const updated = withEdited(item, title, this.editPriority, this.editBgImage, this.editDueAt, this.editCategory);
+    updated.attachments = this.editAttachments.slice();
+    updated.reminderMinutes = this.editReminder;
+    updated.budget = Math.max(0, Math.min(9999, Number(this.draftBudget) || 0));
+    updated.note = this.draftNote.trim();
+    updated.pinned = this.draftPin;
+    updated.starred = this.draftStar;
+    updated.steps = this.draftSteps.slice();
+    updated.repeat = this.draftPeriod;
+    if (item.dueAt !== this.editDueAt || item.repeat !== this.draftPeriod) { updated.anchorDay = 0; }
+    return updated;
+  }
   @State sortMode: SortMode = SortMode.Auto;
   @State draft: string = '';
   @State doneExpanded: boolean = true;
@@ -66,7 +322,29 @@ struct Index {
   @State lastDeleted: Todo[] = [];
   @State undoVisible: boolean = false;
   @State loaded: boolean = false;
-  @State dueOnly: boolean = false;
+  @State dateScope: number = 0;
+
+  private dueMatch(item: Todo, scope: number): boolean {
+    if (scope === 0) { return true; }
+    if (item.dueAt <= 0) { return scope === 4; }
+    const d: number = daysLeft(item.dueAt);
+    if (scope === 5) { return d <= 0; }
+    if (scope === 1) { return d < 0; }
+    if (scope === 2) { return d === 0; }
+    return scope === 3 && d >= 1 && d <= 7;
+  }
+
+  private scopeCount(scope: number): number {
+    return this.todos.filter((t: Todo) => !t.done && this.dueMatch(t, scope)).length;
+  }
+
+  private readShortcut(text: string): string {
+    if (this.sheetMode !== 1 || this.editDueAt > 0) { return text; }
+    const hit: RegExpMatchArray | null = text.match(/^(.+?)\s+[@＠](今天|明天|后天)$/);
+    if (hit === null) { return text; }
+    this.editDueAt = dueAtInDays(['今天', '明天', '后天'].indexOf(hit[2]));
+    return hit[1].trim();
+  }
   private undoTimer: number = -1;
 
   private dueCountNow(): number {
@@ -131,8 +409,11 @@ struct Index {
   @State themeBgValue: string = '';
   @State themeCustom: boolean = false;
   @State themeDeckOpen: number = -1;
-  private themeColors: string[] = ['#F5F6F8', '#FFF4E5', '#E8F5E9', '#E3F2FD', '#F3E5F5', '#FCE4EC',
-    '#FFFDE7', '#E0F7FA', '#ECEFF1', '#37474F', '#1B1B1F', '#263238'];
+  private themeColors: string[] = ['#F5F6F8','#FFD3A6','#BCE9B3','#B4D6FF','#D9C1F5','#FFC3D6','#FFEC97','#AAEAF1',
+    '#C4CBD5','#37474F','#1B1B1F','#263238','#85DCC1','#82C5FB','#BCA4EF','#F59DBA','#FFB482','#FFDA68','#AEDB7F',
+    '#79DAE5','#12584F','#214781','#593D80','#802D57'];
+  private themeNames: string[] = ['雾白','奶杏','浅绿','淡蓝','浅紫','樱粉','浅黄','冰蓝','银灰','岩灰','墨黑','青灰',
+    '薄荷','天蓝','香芋','玫粉','蜜橙','柠黄','青柠','湖蓝','松绿','靛蓝','葡萄','莓红'];
   @State exportHint: string = '';
 
   // 筛选
@@ -183,8 +464,16 @@ struct Index {
       return;
     }
     this.appContext = context;
+    context.eventHub.on('widgetToggle', (id: string) => {
+      if (!this.loaded) { this.widgetQueue.push(id); return; }
+      if (this.todos.some((t: Todo) => t.id === id && !t.done)) { this.toggleTodo(id); }
+    });
     this.repo.init(context)
-      .then(() => this.repo.loadTheme())
+      .then(() => this.repo.loadStyles())
+      .then((values: CategoryStyle[]) => {
+        this.styles = values;
+        return this.repo.loadTheme();
+      })
       .then((mode: number) => {
         this.applyTheme(mode, false);
         return this.repo.loadSearchHistory();
@@ -199,12 +488,24 @@ struct Index {
       })
       .then((value: string) => {
         this.themeBgValue = value;
+        if (this.themeBgKind === 1) { this.applyTheme(this.isDarkTone(value) ? 1 : 0, false); }
         return this.repo.load();
       })
       .then((snapshot: Snapshot) => {
-        this.todos = snapshot.todos;
         this.sortMode = snapshot.sortMode;
+        this.todos = snapshot.todos;
+        this.trash = (snapshot.trash ?? []).filter((r: Removed) => Date.now() - r.at < 30 * 86400000);
+        this.habits = snapshot.habits ?? [];
+        this.memos = snapshot.memos ?? [];
+        this.sessions = snapshot.sessions ?? [];
+        if (this.trash.length !== (snapshot.trash ?? []).length) { this.repo.save(this.snapshot()).catch(() => { this.notice = '回收站未保存'; }); }
+
         this.loaded = true;
+        syncTaskServices(this.appContext, this.todos);
+        this.widgetQueue.forEach((id: string) => {
+          if (this.todos.some((t: Todo) => t.id === id && !t.done)) { this.toggleTodo(id); }
+        });
+        this.widgetQueue = [];
       })
       .catch((err: Error) => {
         console.error(`${TAG} 初始化失败: ${err.message}`);
@@ -215,14 +516,14 @@ struct Index {
   // ---------- 数据计算 ----------
 
   /** 待办列表：筛选 → 排序（Auto 按创建时间正序，Manual 按拖拽序号） */
-  private pendingTodos(): Todo[] {
+  private pendingTodos(showAll: boolean = false): Todo[] {
     let list: Todo[] = this.todos.filter((item: Todo) => !item.done);
-    if (this.dueOnly) {
-      list = list.filter((t: Todo) => t.dueAt > 0 && dayStart(t.dueAt) <= dayStart(Date.now()));
+    if (this.dateScope > 0) {
+      list = list.filter((t: Todo) => this.dueMatch(t, this.dateScope));
     }
     const kw: string = this.keyword.trim().toLowerCase();
     if (kw.length > 0) {
-      list = list.filter((item: Todo) => item.title.toLowerCase().indexOf(kw) >= 0);
+      list = list.filter((item: Todo) => item.title.toLowerCase().includes(kw) || item.note.toLowerCase().includes(kw) || (item.steps ?? []).some((s: Step) => s.title.toLowerCase().includes(kw)));
     }
 
     if (this.filter !== PriorityFilter.All) {
@@ -240,7 +541,8 @@ struct Index {
     } else {
       list.sort((a: Todo, b: Todo) => a.createdAt - b.createdAt);
     }
-    return list;
+    const normal = list.filter((t: Todo) => !t.pinned);
+    return this.pinClosed && !showAll ? normal : list.filter((t: Todo) => t.pinned).concat(normal);
   }
 
   private doneTodos(): Todo[] {
@@ -273,7 +575,7 @@ struct Index {
     let list: Todo[] = this.doneTodos();
     const kw: string = this.keyword.trim().toLowerCase();
     if (kw.length > 0) {
-      list = list.filter((item: Todo) => item.title.toLowerCase().indexOf(kw) >= 0);
+      list = list.filter((item: Todo) => item.title.toLowerCase().includes(kw) || item.note.toLowerCase().includes(kw) || (item.steps ?? []).some((s: Step) => s.title.toLowerCase().includes(kw)));
     }
     if (this.doneCatFilter >= 0) {
       list = list.filter((item: Todo) => item.category === this.doneCatFilter);
@@ -316,8 +618,13 @@ struct Index {
   // ---------- 数据操作 ----------
 
   private persist(): void {
-    const snapshot: Snapshot = { todos: this.todos, sortMode: this.sortMode };
-    this.repo.save(snapshot).catch((err: Error) => {
+    if (!this.loaded) { return; }
+    this.bounce();
+    const snapshot = this.snapshot();
+    this.repo.save(snapshot).then(() => {
+      syncTaskServices(this.appContext, this.todos);
+    }).catch((err: Error) => {
+      this.notice = '未保存，请先导出任务备份';
       console.error(`${TAG} 保存失败: ${err.message}`);
     });
   }
@@ -339,8 +646,31 @@ struct Index {
   }
 
   private toggleTodo(id: string): void {
-    this.todos = this.todos.map((item: Todo) => item.id === id ? withDone(item, !item.done) : item);
-    this.persist();
+    const item = this.todos.find((t: Todo) => t.id === id);
+    if (!item || this.finishing.includes(id)) { return; }
+    if (item.done) {
+      this.todos = this.todos.map((t: Todo) => t.id === id ? withDone(t, false) : t);
+      this.persist();
+      return;
+    }
+    this.finishing = this.finishing.concat([id]);
+    setTimeout(() => {
+      const current = this.todos.find((t: Todo) => t.id === id);
+      if (current && !current.done) {
+        const result = this.todos.map((t: Todo) => t.id === id ? withDone(t, true) : t);
+        if (current.repeat && !result.some((t: Todo) => t.previousId === id) &&
+          !this.trash.some((r: Removed) => r.task.previousId === id)) {
+          const order = result.reduce((a: number, t: Todo) => Math.max(a, t.orderIndex), -1);
+          const next = nextOccurrence(current, order + 1, Date.now());
+          next.bgImage = copyBgImage(current.bgImage);
+          result.push(next);
+        }
+        this.getUIContext().animateTo({ duration: 180, curve: Curve.EaseOut }, () => { this.todos = result; });
+        if (!result.some((t: Todo) => !t.done)) { this.celebrate('✦   全部完成！   ✦'); }
+        this.persist();
+      }
+      this.finishing = this.finishing.filter((x: string) => x !== id);
+    }, 230);
   }
 
   private removeTodo(id: string): void {
@@ -369,6 +699,8 @@ struct Index {
   }
 
   private catName(c: number): string {
+    const style = this.styles.find((s: CategoryStyle) => s.id === c);
+    if (style) { return style.icon + ' ' + style.name; }
     const names: string[] = ['未分类', '日常', '学习', '工作', '其他', '健康', '财务', '购物', '家庭', '娱乐', '出行'];
     if (c >= 0 && c < names.length) {
       return names[c];
@@ -377,6 +709,8 @@ struct Index {
   }
 
   private catColor(c: number): ResourceColor {
+    const style = this.styles.find((s: CategoryStyle) => s.id === c);
+    if (style) { return style.color; }
     if (c === 1) {
       return $r('app.color.color_cat_daily');
     }
@@ -505,7 +839,7 @@ struct Index {
     }
   }
   private pageBg(): ResourceColor {
-    return this.themeBgKind === 0 ? $r('app.color.color_page_bg') : Color.Transparent;
+    return Color.Transparent;
   }
 
   private rootBg(): ResourceColor {
@@ -515,6 +849,7 @@ struct Index {
   private applyThemeColor(color: string): void {
     this.themeBgKind = 1;
     this.themeBgValue = color;
+    this.applyTheme(this.isDarkTone(color) ? 1 : 0, false);
     this.repo.saveBg(1, color).catch((err: Error) => {
       console.error(`[TodoList] 保存背景失败: ${err.message}`);
     });
@@ -675,7 +1010,9 @@ struct Index {
       } else if (this.batchDue >= 0) {
         d = dueAtInDays(this.batchDue);
       }
-      return withEdited(item, item.title, p, item.bgImage, d, item.category);
+      const changed = withEdited(item, item.title, p, item.bgImage, d, item.category);
+      if (d !== item.dueAt) { changed.anchorDay = 0; }
+      return changed;
     });
     this.batchVisible = false;
     this.pickerVisible = false;
@@ -688,6 +1025,15 @@ struct Index {
     this.sheetMode = 1;
     this.editId = '';
     this.editTitle = '';
+    this.editAttachments = [];
+    this.editReminder = -1;
+    this.draftBudget = '';
+    this.draftNote = '';
+    this.draftPin = false;
+    this.draftStar = false;
+    this.draftSteps = [];
+    this.stepName = '';
+    this.draftPeriod = 0;
     this.editPriority = Priority.None;
     this.editBgImage = '';
     this.editDueAt = 0;
@@ -700,6 +1046,15 @@ struct Index {
     this.sheetMode = 1;
     this.editId = '';
     this.editTitle = '';
+    this.editAttachments = [];
+    this.editReminder = -1;
+    this.draftBudget = '';
+    this.draftNote = '';
+    this.draftPin = false;
+    this.draftStar = false;
+    this.draftSteps = [];
+    this.stepName = '';
+    this.draftPeriod = 0;
     this.editPriority = Priority.None;
     this.editBgImage = '';
     this.editCategory = 0;
@@ -740,16 +1095,11 @@ struct Index {
       return;
     }
     clearTimeout(this.undoTimer);
+    this.trash = items.map((t: Todo): Removed => { return { task: t, at: Date.now() }; }).concat(this.trash);
     this.lastDeleted = this.lastDeleted.concat(items);
     this.undoVisible = true;
     this.undoTimer = setTimeout(() => {
       this.undoVisible = false;
-      this.lastDeleted.forEach((deleted: Todo) => {
-        if (deleted.bgImage.length > 0 && deleted.bgImage !== this.themeBgValue &&
-          !this.todos.some((live: Todo) => live.bgImage === deleted.bgImage)) {
-          removeBgImage(deleted.bgImage);
-        }
-      });
       this.lastDeleted = [];
     }, 5000);
   }
@@ -759,10 +1109,8 @@ struct Index {
       return;
     }
     clearTimeout(this.undoTimer);
-    this.todos = this.todos.concat(this.lastDeleted);
-    this.lastDeleted = [];
-    this.undoVisible = false;
-    this.persist();
+    this.restore(this.lastDeleted.map((t: Todo) => t.id));
+
   }
   private rememberSearch(): void {
     const word: string = this.keyword.trim();
@@ -876,6 +1224,20 @@ struct Index {
     return `${d.getMonth() + 1}-${d.getDate()}`;
   }
 
+  private clock(ts: number): string {
+    const d = new Date(ts);
+    return pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+  }
+
+  private pickTime(): void {
+    const d = new Date(this.editDueAt || Date.now());
+    this.getUIContext().showTimePickerDialog({ selected: d, useMilitaryTime: true,
+      onAccept: (v: TimePickerResult) => {
+        d.setHours(v.hour ?? 0, v.minute ?? 0, 0, 0);
+        this.editDueAt = d.getTime();
+      } });
+  }
+
   private openDatePicker(): void {
     const base: Date = this.editDueAt > 0 ? new Date(this.editDueAt) : new Date();
     this.getUIContext().showDatePickerDialog({
@@ -893,6 +1255,15 @@ struct Index {
     this.sheetMode = 0;
     this.editId = item.id;
     this.editTitle = item.title;
+    this.editAttachments = item.attachments?.slice() ?? [];
+    this.editReminder = item.reminderMinutes ?? -1;
+    this.draftBudget = item.budget ? item.budget.toString() : '';
+    this.draftNote = item.note;
+    this.draftPin = !!item.pinned;
+    this.draftStar = !!item.starred;
+    this.draftSteps = (item.steps ?? []).slice();
+    this.stepName = '';
+    this.draftPeriod = item.repeat ?? 0;
     this.editPriority = item.priority;
     this.editBgImage = item.bgImage;
     this.editDueAt = item.dueAt;
@@ -901,7 +1272,8 @@ struct Index {
   }
 
   private saveEdit(): void {
-    const title: string = this.editTitle.trim();
+    this.pushStep();
+    const title: string = this.readShortcut(this.editTitle.trim());
     if (title.length === 0) {
       return;
     }
@@ -913,9 +1285,9 @@ struct Index {
         }
       });
       const base: Todo = createTodo(title, maxOrder + 1);
-      this.todos = this.todos.concat([withEdited(base, title, this.editPriority, this.editBgImage, this.editDueAt, this.editCategory)]);
+      this.todos = this.todos.concat([this.edited(base, title)]);
     } else {
-      this.todos = this.todos.map((item: Todo) => item.id === this.editId ? withEdited(item, title, this.editPriority, this.editBgImage, this.editDueAt, this.editCategory) : item);
+      this.todos = this.todos.map((item: Todo) => item.id === this.editId ? this.edited(item, title) : item);
     }
     this.sheetVisible = false;
     this.persist();
@@ -942,7 +1314,9 @@ struct Index {
       completedAt: 0,
       bgImage: copyBgImage(item.bgImage),
       dueAt: item.dueAt,
-      category: item.category
+      category: item.category,
+      attachments: item.attachments?.slice(), reminderMinutes: item.reminderMinutes, budget: item.budget,
+      steps: (item.steps ?? []).slice(), repeat: item.repeat, anchorDay: item.anchorDay
     };
     this.todos = this.todos.concat([copy]);
     this.sheetVisible = false;
@@ -954,7 +1328,7 @@ struct Index {
     }
     this.getUIContext().showAlertDialog({
       title: `删除 ${count} 项任务`,
-      message: '删除后无法恢复，确定继续吗？',
+      message: '删除后可在 5 秒内撤销，确定继续吗？',
       autoCancel: true,
       primaryButton: {
         value: '取消',
@@ -1019,12 +1393,13 @@ struct Index {
     }
     list.splice(target, 0, moved);
 
-    const reordered: Todo[] = [];
-    for (let i = 0; i < list.length; i++) {
-      reordered.push(withOrder(list[i], i));
-    }
-    const doneList: Todo[] = this.todos.filter((item: Todo) => item.done);
-    this.todos = reordered.concat(doneList);
+    // Keep hidden tasks in their previous slots when a filter is active.
+    const pending = this.todos.filter((t: Todo) => !t.done);
+    pending.sort((a: Todo, b: Todo) => this.sortMode === SortMode.Manual ? a.orderIndex - b.orderIndex : a.createdAt - b.createdAt);
+    const visible: Set<string> = new Set<string>(list.map((t: Todo) => t.id));
+    let slot = 0;
+    this.todos = pending.map((t: Todo, i: number) => withOrder(visible.has(t.id) ? list[slot++] : t, i))
+      .concat(this.todos.filter((t: Todo) => t.done));
     this.sortMode = SortMode.Manual;
     this.persist();
   }
@@ -1042,7 +1417,6 @@ struct Index {
       Row() {
         Text('我的待办').fontSize(26).fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.color_text_primary')).layoutWeight(1)
-          .layoutWeight(1)
 
         if (this.sortMode === SortMode.Manual) {
           Text('按时间排序')
@@ -1087,14 +1461,15 @@ struct Index {
       Row({ space: 12 }) {
         Column({ space: 5 }) {
           Text(`剩余 ${this.allPendingCount()} 项`).fontSize(21).fontWeight(FontWeight.Bold).fontColor(Color.White)
+            .scale({ x: this.pulse, y: this.pulse }).animation({ duration: 145, curve: Curve.EaseOut })
           Text(`已完成 ${this.todos.length - this.allPendingCount()} / ${this.todos.length} 项`).fontSize(12).fontColor('#D4F1E8')
           Progress({ value: this.completionRate(), total: 100, type: ProgressType.Linear })
             .width('96%').height(6).color('#B2F4CB').backgroundColor('#487E76')
             .animation({ duration: 280, curve: Curve.EaseOut })
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-        Button(this.dueOnly ? '取消到期筛选' : `今日及逾期 · ${this.dueCountNow()}`)
-          .fontSize(13).height(40).backgroundColor(this.dueOnly ? '#FFE2A1' : '#DAF6EA').fontColor('#10473F')
-          .onClick(() => { this.dueOnly = !this.dueOnly; })
+        Button(this.dateScope === 5 ? '取消到期筛选' : `今日及逾期 · ${this.dueCountNow()}`)
+          .fontSize(13).height(40).backgroundColor(this.dateScope === 5 ? '#FFE2A1' : '#DAF6EA').fontColor('#10473F')
+          .onClick(() => { this.dateScope = this.dateScope === 5 ? 0 : 5; })
       }.width('100%').padding(16).borderRadius(22)
         .linearGradient({ angle: 112, colors: [['#103D3B', 0], ['#127564', 1]] })
     }
@@ -1112,7 +1487,7 @@ struct Index {
       .backgroundColor(this.filter === value ? $r('app.color.color_chip_active_bg') : $r('app.color.color_chip_bg'))
       .onClick(() => {
         this.filter = value;
-        if (value === PriorityFilter.All) { this.dueOnly = false; }
+        if (value === PriorityFilter.All) { this.dateScope = 0; }
       })
   }
 
@@ -1121,7 +1496,7 @@ struct Index {
     Row({ space: 8 }) {
       Text('🔍')
         .fontSize(13)
-      TextInput({ placeholder: '搜索任务标题', text: this.keyword })
+      TextInput({ placeholder: '搜索标题、备注或子任务', text: this.keyword })
         .id('todoSearch')
         .placeholderColor($r('app.color.color_text_tertiary'))
         .fontSize(14)
@@ -1180,7 +1555,26 @@ struct Index {
     }
   }
   @Builder
+  scopeButton(label: string, scope: number) {
+    Row({ space: 3 }) {
+      Text(label).fontSize(12).fontColor(this.dateScope === scope ? Color.White : $r('app.color.color_text_secondary'))
+      Text(this.scopeCount(scope).toString()).fontSize(14).fontWeight(FontWeight.Bold)
+        .fontColor(this.dateScope === scope ? Color.White : (scope === 1 ? $r('app.color.color_danger') : $r('app.color.color_primary')))
+    }.layoutWeight(scope === 3 ? 1.35 : (scope === 4 ? 1.15 : 1)).height(44).borderRadius(13)
+      .justifyContent(FlexAlign.Center)
+      .backgroundColor(this.dateScope === scope ? '#115B50' : $r('app.color.color_card_bg'))
+      .animation({ duration: 160, curve: Curve.EaseOut })
+      .onClick(() => { this.dateScope = this.dateScope === scope ? 0 : scope; })
+  }
+
+  @Builder
   filterBar() {
+    Row({ space: 5 }) {
+      this.scopeButton('逾期', 1)
+      this.scopeButton('今天', 2)
+      this.scopeButton('未来7天', 3)
+      this.scopeButton('未排期', 4)
+    }.width('100%').margin({ top: 8 })
     Row({ space: 8 }) {
       this.filterChip('全部', PriorityFilter.All)
       this.filterChip('高', PriorityFilter.High)
@@ -1270,7 +1664,7 @@ struct Index {
           .justifyContent(FlexAlign.Center)
         } else {
           Checkbox({ name: item.id, group: 'pending' })
-            .select(item.done)
+            .select(this.finishing.includes(item.id))
             .selectedColor($r('app.color.color_primary'))
             .width(22)
             .height(22)
@@ -1284,9 +1678,14 @@ struct Index {
         }
 
         Column({ space: 4 }) {
-          this.highlightedTitle(item.title, item.bgImage.length > 0, false)
+          this.highlightedTitle(item.title, item.bgImage.length > 0, this.finishing.includes(item.id))
+          if (item.note) {
+            Text(item.note).fontSize(12).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+              .fontColor(item.bgImage ? Color.White : $r('app.color.color_text_secondary'))
+          }
           Row({ space: 6 }) {
-            Text(item.category > 0 ? this.catName(item.category) : formatTime(item.createdAt))
+            Text((item.repeat ? '↻ ' : '') + (item.category > 0 ? this.catName(item.category) : formatTime(item.createdAt)))
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
               .fontSize(11)
               .fontColor(item.bgImage.length > 0 ? '#EDEDED' : $r('app.color.color_text_tertiary'))
             if (effectivePriority(item) !== Priority.None) {
@@ -1298,7 +1697,7 @@ struct Index {
                 .backgroundColor(item.bgImage.length > 0 ? '#4DFFFFFF' : $r('app.color.color_chip_bg'))
             }
             if (item.dueAt > 0) {
-              Text(dueText(item))
+              Text(dueText(item) + ' ' + this.clock(item.dueAt))
                 .fontSize(10)
                 .fontColor(item.bgImage.length > 0 ? Color.White : this.dueColor(item))
                 .padding({ left: 5, right: 5, top: 1, bottom: 1 })
@@ -1310,7 +1709,20 @@ struct Index {
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
 
-        Text('›')
+        Text(item.starred ? '★' : (item.pinned ? '↑' : '•••'))
+          .width(44).height(44).textAlign(TextAlign.Center)
+          .onTouch((event: TouchEvent) => {
+            if (event.type === TouchType.Down) { this.suppressRowClick = true; }
+            else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+              setTimeout(() => { this.suppressRowClick = false; }, 220);
+            }
+          })
+          .bindMenu([{ value: this.peekId === item.id ? '收起详情' : '展开详情', action: () => {
+            this.getUIContext().animateTo({ duration: 220, curve: Curve.EaseOut }, () => { this.peekId = this.peekId === item.id ? '' : item.id; });
+          } }, { value: item.pinned ? '取消置顶' : '置顶', action: () => { this.setFlag(item, true); } },
+            { value: item.starred ? '取消收藏' : '收藏', action: () => { this.setFlag(item, false); } },
+            { value: '编辑', action: () => { this.openEdit(item); } },
+            { value: '移至回收站', action: () => { this.removeTodo(item.id); } }])
           .fontSize(18)
           .fontColor(item.bgImage.length > 0 ? '#B0FFFFFF' : $r('app.color.color_text_tertiary'))
           .padding({ left: 6 })
@@ -1427,9 +1839,41 @@ struct Index {
     .border({ width: 1, color: $r('app.color.color_divider') })
   }
   @Builder
+  swipeKey(item: Todo, complete: boolean) {
+    Button(complete ? '✓ 完成' : '删除').height(52).width(78).fontSize(14)
+      .backgroundColor(complete ? '#096B59' : '#B43242')
+      .onClick(() => {
+        if (complete) { this.toggleTodo(item.id); } else { this.removeTodo(item.id); }
+      })
+  }
+
+  @Builder
+  stepList(item: Todo) {
+    Column({ space: 4 }) {
+      Row({ space: 8 }) {
+        Text((this.expanded === item.id ? '▾ ' : '› ') + '子任务 ' + this.stepCount(item) + '/' + (item.steps ?? []).length)
+          .fontSize(13).fontColor($r('app.color.color_text_primary'))
+        Progress({ value: this.stepCount(item), total: (item.steps ?? []).length, type: ProgressType.Linear })
+          .layoutWeight(1).color($r('app.color.color_primary'))
+      }.width('100%').height(40).onClick(() => { this.getUIContext().animateTo({ duration: 220, curve: Curve.EaseOut }, () => { this.expanded = this.expanded === item.id ? '' : item.id; }); })
+      if (this.expanded === item.id) {
+        ForEach(item.steps ?? [], (s: Step, n: number) => {
+          Row({ space: 10 }) {
+            Text(s.done ? '✓' : '○').fontColor($r('app.color.color_primary'))
+            Text(s.title).layoutWeight(1).fontSize(14).fontColor($r('app.color.color_text_primary'))
+              .decoration({ type: s.done ? TextDecorationType.LineThrough : TextDecorationType.None })
+          }.width('100%').constraintSize({ minHeight: 40 }).onClick(() => { this.flipStep(item.id, n); })
+        }, (s: Step, n: number) => n + ':' + s.title + s.done)
+      }
+    }.width('100%').padding({ left: 16, right: 16 }).backgroundColor($r('app.color.color_card_bg')).borderRadius(14)
+  }
+
+  @Builder
   pendingSection() {
     if (!this.loaded) {
       this.skeletonList(3)
+    } else if (this.pinClosed && !this.pendingTodos().length && this.pendingTodos(true).length) {
+      Text('置顶已折叠，点击上方展开').fontColor($r('app.color.color_text_secondary')).layoutWeight(1)
     } else if (this.pendingTodos().length === 0) {
       Column({ space: 10 }) {
         this.emptyArt()
@@ -1468,7 +1912,7 @@ struct Index {
             .onClick(() => {
               this.keyword = '';
               this.filter = PriorityFilter.All;
-              this.dueOnly = false;
+              this.dateScope = 0;
             })
         }
       }
@@ -1479,10 +1923,26 @@ struct Index {
       List({ space: 10 }) {
         ForEach(this.pendingTodos(), (item: Todo) => {
           ListItem() {
-            this.todoRow(item)
+            Column({ space: 2 }) {
+              this.todoRow(item)
+              if (this.peekId === item.id) {
+                Column({ space: 6 }) {
+                  Text(item.title).fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.color_text_primary'))
+                  Text(item.note || '未填写备注').fontSize(14).fontColor($r('app.color.color_text_secondary'))
+                  Text(this.periods[item.repeat ?? 0] + ' · ' + (item.dueAt ? this.formatFull(item.dueAt) : '未排期') + ' · 预算 ' + (item.budget ?? 0) + ' 分')
+                    .fontSize(12).fontColor($r('app.color.color_text_secondary'))
+                }.alignItems(HorizontalAlign.Start).width('100%').padding(14).borderRadius(14).backgroundColor($r('app.color.color_card_bg'))
+                  .transition(TransitionEffect.OPACITY.combine(TransitionEffect.translate({ y: -6 })))
+                  .onClick(() => { this.peekId = ''; })
+              }
+              if ((item.steps ?? []).length > 0) { this.stepList(item) }
+            }.width('100%')
           }
-          .scale(this.dragScale(item))
-          .opacity(this.draggingId === item.id ? 0.55 : 1)
+          .swipeAction({ start: { builder: () => { this.swipeKey(item, true); } },
+            end: { builder: () => { this.swipeKey(item, false); } }, edgeEffect: SwipeEdgeEffect.Spring })
+          .enabled(!this.finishing.includes(item.id))
+          .scale(this.finishing.includes(item.id) ? { x: 0.96, y: 0.92 } : this.dragScale(item))
+          .opacity(this.finishing.includes(item.id) ? 0.5 : (this.draggingId === item.id ? 0.55 : 1))
           .animation({ duration: 160, curve: Curve.EaseOut })
         }, (item: Todo) => `${item.id}-${item.updatedAt}-${this.keyword}`)
       }
@@ -1632,9 +2092,14 @@ struct Index {
       this.headerBar()
       this.searchBar()
       this.filterBar()
+      if (this.pendingTodos(true).some((t: Todo) => t.pinned)) {
+        Text((this.pinClosed ? '› ' : '▾ ') + '置顶 · ' + this.pendingTodos(true).filter((t: Todo) => t.pinned).length)
+          .fontColor($r('app.color.color_primary')).width('100%').height(36)
+          .onClick(() => { this.pinClosed = !this.pinClosed; })
+      }
       this.pendingSection()
       if (this.pendingTodos().length > 0) {
-        Text('长按任务卡片可拖动排序')
+        Text('右滑显示完成 · 左滑显示删除 · 长按排序')
           .fontSize(11)
           .fontColor($r('app.color.color_text_tertiary'))
           .width('100%')
@@ -1801,6 +2266,33 @@ struct Index {
     .backgroundColor(this.pageBg())
   }
   @Builder
+  stepEditor() {
+    Row({ space: 5 }) {
+      Text('重复').fontSize(12).fontColor($r('app.color.color_text_secondary'))
+      ForEach(this.periods, (label: string, i: number) => {
+        Button(label).fontSize(12).height(36).layoutWeight(1).padding(0)
+          .backgroundColor(this.draftPeriod === i ? '#096B59' : $r('app.color.color_chip_bg'))
+          .fontColor(this.draftPeriod === i ? Color.White : $r('app.color.color_text_primary'))
+          .onClick(() => { this.draftPeriod = i; })
+      })
+    }.width('100%')
+    if (this.draftPeriod > 0) {
+      Text('完成时按原截止日生成下一期；未排期则从完成日算起。').fontSize(12).fontColor($r('app.color.color_text_secondary'))
+    }
+    Row({ space: 8 }) {
+      TextInput({ text: this.stepName, placeholder: '添加子任务' }).layoutWeight(1).maxLength(80)
+        .onChange((v: string) => { this.stepName = v; }).onSubmit(() => { this.pushStep(); })
+      Button('添加').enabled(this.stepName.trim().length > 0).onClick(() => { this.pushStep(); })
+    }.width('100%')
+    ForEach(this.draftSteps, (s: Step, i: number) => {
+      Row() {
+        Text((s.done ? '✓ ' : '○ ') + s.title).layoutWeight(1).fontColor($r('app.color.color_text_primary'))
+        Button('移除').fontSize(12).onClick(() => { this.draftSteps = this.draftSteps.filter((v: Step, n: number) => n !== i); })
+      }.width('100%')
+    }, (s: Step, i: number) => i + ':' + s.title + s.done)
+  }
+
+  @Builder
   editSheet() {
     Column({ space: 12 }) {
       Scroll() {
@@ -1846,7 +2338,7 @@ struct Index {
       .width('100%')
       .alignItems(VerticalAlign.Center)
 
-      TextInput({ placeholder: '任务内容', text: this.editTitle })
+      TextInput({ placeholder: this.sheetMode === 1 ? '任务内容，如：交报告 @明天' : '任务内容', text: this.editTitle })
         .placeholderColor($r('app.color.color_text_tertiary'))
         .fontSize(15)
         .fontColor($r('app.color.color_text_primary'))
@@ -1973,6 +2465,21 @@ struct Index {
       .width('100%')
       .alignItems(VerticalAlign.Center)
 
+      TextArea({ text: this.draftNote, placeholder: '备注（可搜索）' }).height(78).onChange((v: string) => { this.draftNote = v; })
+      Row({ space: 8 }) {
+        Button(this.draftPin ? '已置顶' : '置顶').backgroundColor(this.draftPin ? '#096B59' : '#526674').onClick(() => { this.draftPin = !this.draftPin; })
+        Button(this.draftStar ? '★ 已收藏' : '☆ 收藏').backgroundColor(this.draftStar ? '#925617' : '#526674').onClick(() => { this.draftStar = !this.draftStar; })
+      }
+      Row({ space: 8 }) {
+        Button(this.editDueAt ? '时间 · ' + this.clock(this.editDueAt) : '设定具体时间').fontSize(13).onClick(() => { this.pickTime(); })
+        TextInput({ text: this.draftBudget, placeholder: '预算（分钟）' }).layoutWeight(1).type(InputType.Number).maxLength(4)
+          .onChange((v: string) => { this.draftBudget = v; })
+      }.width('100%')
+      TaskExtras({ attachments: $editAttachments, reminder: $editReminder })
+      if (this.editReminder >= 0 && !this.editDueAt) {
+        Text('请设置截止日期和时间后启用提醒').fontColor($r('app.color.color_danger')).fontSize(13)
+      }
+      this.stepEditor()
       if (this.sheetMode === 0 && this.editId.length > 0) {
         Text(this.timelineText())
           .fontSize(11)
@@ -2496,6 +3003,21 @@ struct Index {
 
   @Builder
   calendarPanel() {
+    Row({ space: 8 }) {
+      Button('月历').backgroundColor(!this.weekView ? '#096B59' : '#597171').onClick(() => { this.weekView = false; })
+      Button('周历').backgroundColor(this.weekView ? '#096B59' : '#597171').onClick(() => {
+        this.weekView = true;
+        this.weekOffset = 0;
+        this.chosenDate = dayStart(Date.now());
+      })
+    }.margin({ bottom: 8 })
+    if (this.weekView) { this.weekPanel() } else {
+      Column() { this.monthPanel() }.width('100%').layoutWeight(1)
+    }
+  }
+
+  @Builder
+  monthPanel() {
     Column({ space: 10 }) {
       Row({ space: 8 }) {
         Text('‹')
@@ -2760,6 +3282,7 @@ struct Index {
     })
     .onClick(() => {
       this.themeCustom = true;
+      this.themeDeckOpen = this.themeBgKind === 2 ? 0 : 1;
     })
   }
 
@@ -2817,10 +3340,10 @@ struct Index {
   colorDeckBody() {
     Column({ space: 10 }) {
       Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start }) {
-        ForEach(this.themeColors, (c: string) => {
-          Row()
-            .width(34)
-            .height(34)
+        ForEach(this.themeColors, (c: string, i: number) => {
+          Text(this.themeNames[i]).fontSize(12).fontColor(this.isDarkTone(c) ? Color.White : '#182327').textAlign(TextAlign.Center)
+            .width('21%')
+            .height(40)
             .borderRadius(10)
             .backgroundColor(c)
             .border({
@@ -2895,6 +3418,7 @@ struct Index {
 
   @Builder
   themeCustomPanel() {
+    Scroll() {
     Column({ space: 10 }) {
       this.themeDeckCard(0, '照片')
       this.themeDeckCard(1, '其他颜色')
@@ -2905,11 +3429,8 @@ struct Index {
         .width('100%')
         .margin({ top: 6 })
 
-      Blank()
-    }
-    .width('100%')
-    .height('100%')
-    .alignItems(HorizontalAlign.Start)
+    }.width('100%').alignItems(HorizontalAlign.Start)
+    }.width('100%').height('100%')
   }
   @Builder
   workPage() {
@@ -2930,6 +3451,13 @@ struct Index {
 
         Scroll() {
           Column({ space: 10 }) {
+            this.workMenuRow('习惯打卡', '每周目标 · 点击打卡', 12)
+            this.workMenuRow('随手记', '按时间记录 · 一键转任务', 13)
+            this.workMenuRow('我的收藏', '已加星任务与快捷编辑', 9)
+            this.workMenuRow('回收站', '保留 30 天 · 批量恢复或清空', 10)
+            this.workMenuRow('任务备份', '复制 JSON · 粘贴合并恢复', 11)
+            this.workMenuRow('今日专注', '选择任务 · 番茄钟与休息', 7)
+            this.workMenuRow('自定义分类', '编辑名称、图标和颜色', 8)
             this.workMenuRow('分类', '按优先级与任务类型查看数量分布', 1)
             this.workMenuRow('日历', '按日期查看当天任务，可翻月', 2)
             this.workMenuRow('背景', '白色 / 黑色 / 自定义照片与颜色', 3)
@@ -2994,7 +3522,13 @@ struct Index {
           } else if (this.workDetail === 5) {
             this.statPanel()
           } else {
-            this.aboutPanel()
+            if (this.workDetail === 7) {
+              this.focusPanel()
+            } else if (this.workDetail === 8) {
+              this.stylePanel()
+            } else {
+              if (this.workDetail === 12) { this.habitPanel() } else if (this.workDetail === 13) { this.memoPanel() } else if (this.workDetail >= 9) { this.library() } else { this.aboutPanel() }
+            }
           }
         }
         .width('100%')
@@ -3024,6 +3558,13 @@ struct Index {
     if (this.workDetail === 5) {
       return '统计';
     }
+    if (this.workDetail === 7) { return '今日专注'; }
+    if (this.workDetail === 8) { return '自定义分类'; }
+    if (this.workDetail === 9) { return '我的收藏'; }
+    if (this.workDetail === 10) { return '回收站'; }
+    if (this.workDetail === 11) { return '任务备份'; }
+    if (this.workDetail === 12) { return '习惯打卡'; }
+    if (this.workDetail === 13) { return '随手记'; }
     return '关于';
   }
 
@@ -3094,12 +3635,310 @@ struct Index {
       this.magTY = Math.round(((event.y / 70) - 0.5) * 10 * 10) / 10;
     })
     .onClick(() => {
+      if (target === 8) { this.setStyle(1); }
       this.workDetail = target;
     })
   }
 
+  private weekDays(offset: number): number[] {
+    const now = new Date();
+    const start = (now.getDay() + 6) % 7;
+    const dates: number[] = [];
+    for (let n = 0; n < 7; n++) { dates.push(dayStart(dueAtInDays(n - start + 7 * offset))); }
+    return dates;
+  }
+
+  private eventsOn(ts: number): Todo[] {
+    return this.todos.filter((t: Todo) => !!t.dueAt && dayStart(t.dueAt) === ts).sort((a: Todo,b: Todo) => a.dueAt - b.dueAt);
+  }
+
+  private tickHabit(h: Habit): void {
+    const day = dayStart(Date.now());
+    const list = h.dates.includes(day) ? h.dates.filter((t: number) => t !== day) : h.dates.concat([day]);
+    const next: Habit = { id: h.id, title: h.title, target: h.target, dates: list };
+    if (this.weekHits(h) < h.target && this.weekHits(next) >= h.target) { this.celebrate('✦ 本周习惯目标达成'); }
+    this.habits = this.habits.map((v: Habit) => h.id === v.id ? next : v);
+    this.persist();
+  }
+
+  private addHabit(): void {
+    if (!this.habitDraft.trim()) { return; }
+    const h: Habit = { id: Date.now().toString(), title: this.habitDraft.trim(), dates: [], target: this.habitTarget };
+    this.habits = [h].concat(this.habits);
+    this.habitDraft = '';
+    this.persist();
+  }
+
+  private weekHits(h: Habit): number {
+    return this.weekDays(0).filter((d: number) => h.dates.includes(d)).length;
+  }
+
+  private addMemo(): void {
+    if (!this.memoDraft.trim()) { return; }
+    const m: Memo = { id: Date.now().toString(), text: this.memoDraft.trim(), at: Date.now() };
+    this.memos = [m].concat(this.memos);
+    this.memoDraft = '';
+    this.persist();
+  }
+
+  private convertMemo(m: Memo): void {
+    if (this.memos.some((v: Memo) => v.id === m.id && !!v.linked)) { return; }
+    const task = createTodo(m.text.split('\n')[0].slice(0, 80), this.todos.reduce((max: number,t: Todo) => Math.max(max,t.orderIndex),-1)+1);
+    task.note = m.text;
+    this.todos = this.todos.concat([task]);
+    const linked: Memo = { id: m.id, text: m.text, at: m.at, linked: task.id };
+    this.memos = this.memos.map((v: Memo) => v.id === m.id ? linked : v);
+    this.persist();
+  }
+
+  private spent(id: string): number {
+    return this.sessions.filter((s: Session) => !id || s.task === id).reduce((sum: number, s: Session) => sum + s.minutes, 0);
+  }
+
+  @Builder
+  weekPanel() {
+    Column({ space: 12 }) {
+      Row() {
+        Button('上周').onClick(() => { this.weekOffset--; this.chosenDate = this.weekDays(this.weekOffset)[0]; })
+        Blank()
+        Text(this.formatFull(this.chosenDate).slice(0,10)).fontColor($r('app.color.color_text_primary'))
+        Blank()
+        Button('下周').onClick(() => { this.weekOffset++; this.chosenDate = this.weekDays(this.weekOffset)[0]; })
+      }.width('100%')
+      Row({ space: 3 }) {
+        ForEach(this.weekDays(this.weekOffset), (d: number, i: number) => {
+          Text('一二三四五六日'.charAt(i) + '\n' + new Date(d).getDate() + '\n' + (this.eventsOn(d).length || '·'))
+            .layoutWeight(1).textAlign(TextAlign.Center).fontSize(13).height(72).borderRadius(14)
+            .fontColor(d === this.chosenDate ? Color.White : $r('app.color.color_text_primary'))
+            .backgroundColor(d === this.chosenDate ? '#096B59' : $r('app.color.color_card_bg')).onClick(() => { this.chosenDate = d; })
+        }, (d: number) => d.toString())
+      }.width('100%')
+      Button('＋ 新建当天任务').onClick(() => { this.startCreate(); this.editDueAt = this.chosenDate + 9 * 3600000; })
+      List({ space: 6 }) {
+        ForEach(this.eventsOn(this.chosenDate), (t: Todo) => {
+          ListItem() {
+            Text(this.clock(t.dueAt) + (t.done ? '  ✓  ' : '  ○  ') + t.title).width('100%').padding(14)
+              .fontColor($r('app.color.color_text_primary')).backgroundColor($r('app.color.color_card_bg')).borderRadius(12)
+              .onClick(() => { this.openEdit(t); })
+          }
+        }, (t: Todo) => t.id + ':' + t.updatedAt)
+      }.width('100%').layoutWeight(1)
+    }.width('100%').layoutWeight(1)
+  }
+
+  @Builder
+  habitPanel() {
+    Scroll() {
+      Column({ space: 12 }) {
+        TextInput({ text: this.habitDraft, placeholder: '想坚持什么？' }).maxLength(42).onChange((v: string) => { this.habitDraft = v; })
+        Row({ space: 8 }) {
+          Button('−').onClick(() => { this.habitTarget = Math.max(1,this.habitTarget-1); })
+          Text('每周 ' + this.habitTarget + ' 天').fontColor($r('app.color.color_text_primary'))
+          Button('＋').onClick(() => { this.habitTarget = Math.min(7,this.habitTarget+1); })
+          Button('添加').enabled(!!this.habitDraft.trim()).onClick(() => { this.addHabit(); })
+        }
+        ForEach(this.habits, (h: Habit) => {
+          Column({ space: 8 }) {
+            Text(h.title + ' · ' + this.weekHits(h) + '/' + h.target + (this.weekHits(h)>=h.target?'  已达标':''))
+              .fontColor($r('app.color.color_text_primary')).fontSize(17)
+            Row({ space: 4 }) {
+              ForEach(this.weekDays(0), (d: number,i: number) => {
+                Text('一二三四五六日'.charAt(i)).layoutWeight(1).height(32).textAlign(TextAlign.Center).borderRadius(12)
+                  .backgroundColor(h.dates.includes(d)?'#096B59':$r('app.color.color_chip_bg'))
+                  .fontColor(h.dates.includes(d)?Color.White:$r('app.color.color_text_primary'))
+              })
+            }.width('100%')
+            Button(h.dates.includes(dayStart(Date.now()))?'✓ 今日已打卡 · 撤销':'今日打卡').onClick(() => { this.tickHabit(h); })
+          }.width('100%').padding(14).borderRadius(16).backgroundColor($r('app.color.color_card_bg'))
+        }, (h: Habit) => h.id + ':' + h.dates.length)
+      }.width('100%')
+    }.height('100%').width('100%')
+  }
+
+  @Builder
+  memoPanel() {
+    Scroll() {
+      Column({ space: 10 }) {
+        TextArea({ text: this.memoDraft, placeholder: '记下想法…' }).height(100).maxLength(1000).onChange((v: string) => { this.memoDraft = v; })
+        Button('保存随手记').enabled(!!this.memoDraft.trim()).onClick(() => { this.addMemo(); })
+        ForEach(this.memos, (m: Memo) => {
+          Column({ space: 8 }) {
+            Text('●  ' + formatTime(m.at)).fontSize(12).fontColor($r('app.color.color_primary'))
+            Text(m.text).fontSize(15).fontColor($r('app.color.color_text_primary'))
+            Button(m.linked?'已转为任务':'转为任务').enabled(!m.linked).onClick(() => { this.convertMemo(m); })
+          }.alignItems(HorizontalAlign.Start).width('100%').padding(14).backgroundColor($r('app.color.color_card_bg')).borderRadius(14)
+        }, (m: Memo) => m.id + ':' + m.linked)
+      }.width('100%')
+    }.height('100%').width('100%')
+  }
+
+  @Builder
+  library() {
+    Scroll() {
+      Column({ space: 10 }) {
+        if (this.workDetail === 9) {
+          if (!this.todos.some((t: Todo) => t.starred)) { Text('在任务编辑页点 ☆ 收藏').fontColor($r('app.color.color_text_secondary')) }
+          ForEach(this.todos.filter((t: Todo) => !!t.starred), (t: Todo) => {
+            Row() {
+              Text((t.done ? '✓ ' : '') + t.title).layoutWeight(1).fontColor($r('app.color.color_text_primary')).onClick(() => { this.openEdit(t); })
+              Button('★ 取消收藏').fontSize(12).onClick(() => { this.setFlag(t, false); })
+            }.padding(12).width('100%').backgroundColor($r('app.color.color_card_bg')).borderRadius(14)
+          }, (t: Todo) => t.id + ':' + t.updatedAt)
+        } else if (this.workDetail === 10) {
+          Text('删除后保留 30 天 · 共 ' + this.trash.length + ' 项').fontColor($r('app.color.color_text_secondary'))
+          Row({ space: 6 }) {
+            Button('全选').onClick(() => { this.marked = this.trash.map((r: Removed) => r.task.id); })
+            Button('恢复 ' + this.marked.length).enabled(this.marked.length > 0).onClick(() => { this.restore(this.marked); })
+            Button('清空').enabled(this.trash.length > 0).backgroundColor('#B43242').onClick(() => { this.emptyTrash(); })
+          }
+          ForEach(this.trash, (r: Removed) => {
+            Text((this.marked.includes(r.task.id) ? '✓ ' : '○ ') + r.task.title + ' · ' + formatTime(r.at))
+              .fontColor($r('app.color.color_text_primary')).width('100%').padding(14).borderRadius(14).backgroundColor($r('app.color.color_card_bg'))
+              .onClick(() => { this.marked = this.marked.includes(r.task.id) ? this.marked.filter((id: string) => id !== r.task.id) : this.marked.concat([r.task.id]); })
+          }, (r: Removed) => r.task.id + ':' + r.at)
+        } else {
+          Text('备份当前任务及子任务，不含媒体文件、回收站和工作台记录。同 ID 不覆盖。').fontColor($r('app.color.color_text_secondary'))
+          Button('复制任务 JSON').onClick(() => { this.exportData(); })
+          Text(this.exportHint).fontColor($r('app.color.color_primary'))
+          TextArea({ text: this.importText, placeholder: '在这里粘贴任务 JSON' }).height(164).onChange((v: string) => { this.importText = v; })
+          Button('检查并合并').enabled(this.importText.trim().length > 0).onClick(() => { this.importTasks(); })
+          Text(this.notice).fontColor($r('app.color.color_text_secondary'))
+        }
+      }.width('100%').padding(10)
+    }.width('100%').height('100%')
+  }
+
+  @Builder
+  stylePanel() {
+    Scroll() {
+      Column({ space: 12 }) {
+        Text('选择一个分类进行自定义，已有任务会同步显示新名称。').fontSize(13).fontColor($r('app.color.color_text_secondary'))
+        Flex({ wrap: FlexWrap.Wrap }) {
+          ForEach(this.categoryIds().slice(1), (id: number) => {
+            Button(this.catName(id)).height(38).fontSize(13).margin(3).backgroundColor(this.catColor(id))
+              .border({ width: 2, color: id === this.customId ? $r('app.color.color_text_primary') : Color.Transparent })
+              .onClick(() => { this.setStyle(id); })
+          })
+        }.width('100%')
+        TextInput({ text: this.customName, placeholder: '分类名' }).maxLength(6).onChange((s: string) => { this.customName = s; })
+        Row({ space: 4 }) {
+          ForEach(this.icons, (icon: string) => {
+            Button(icon).padding(0).layoutWeight(1).height(40).backgroundColor(this.customIcon === icon ? '#096B59' : '#597171')
+              .onClick(() => { this.customIcon = icon; })
+          })
+        }.width('100%')
+        Row({ space: 4 }) {
+          ForEach(this.tones, (color: string) => {
+            Button(this.customColor === color ? '✓' : '').layoutWeight(1).height(40).padding(0).backgroundColor(color)
+              .onClick(() => { this.customColor = color; })
+          })
+        }.width('100%')
+        Text(this.customIcon + ' ' + this.customName).fontColor(this.customColor).fontSize(18)
+        Row({ space: 8 }) {
+          Button('恢复默认').onClick(() => { this.commitStyle(true); })
+          Button('保存分类').backgroundColor('#096B59').onClick(() => { this.commitStyle(false); })
+        }
+        Text(this.styleHint).fontColor($r('app.color.color_text_secondary'))
+      }.width('100%').padding(12)
+    }.width('100%').height('100%')
+  }
+
+  @Builder
+  focusPanel() {
+    Scroll() {
+      Column({ space: 14 }) {
+        Stack() {
+          Progress({ value: this.minutes * 60 - this.seconds, total: this.minutes * 60, type: ProgressType.Ring })
+            .width(182).height(182).color($r('app.color.color_primary'))
+          Column() {
+            Text(pad2(Math.floor(this.seconds / 60)) + ':' + pad2(this.seconds % 60)).fontSize(34).fontColor($r('app.color.color_text_primary'))
+            Text(!this.seconds ? '本轮结束' : (this.minutes === 5 ? '休息' : '专注')).fontColor($r('app.color.color_text_secondary'))
+          }
+        }
+        Row({ space: 6 }) {
+          ForEach([25, 45, 5], (n: number) => {
+            Button((n === 5 ? '休息 ' : '') + n + ' 分').layoutWeight(1).padding(0).fontSize(13).enabled(!this.running)
+              .backgroundColor(this.minutes === n ? '#096B59' : '#597171').onClick(() => { this.resetTimer(n); })
+          })
+        }.width('100%')
+        Row({ space: 8 }) {
+          Button(this.running ? '暂停' : (this.seconds < this.minutes * 60 && this.seconds > 0 ? '继续' : '开始')).backgroundColor('#096B59')
+            .onClick(() => { this.toggleTimer(); })
+          Button('重置').onClick(() => { this.resetTimer(this.minutes); })
+        }
+        Text(this.running ? '本轮计时中' : '选择本轮任务 · 可选').fontSize(13).fontColor($r('app.color.color_text_secondary'))
+        ForEach(this.todos.filter((t: Todo) => !t.done), (t: Todo) => {
+          Text((this.focusId === t.id ? '✓  ' : '○  ') + t.title).width('100%').padding(14).borderRadius(14)
+            .backgroundColor(this.focusId === t.id ? '#096B59' : $r('app.color.color_card_bg'))
+            .fontColor(this.focusId === t.id ? Color.White : $r('app.color.color_text_primary'))
+            .enabled(!this.running && (this.seconds === this.minutes * 60 || !this.seconds)).onClick(() => { this.focusId = this.focusId === t.id ? '' : t.id; })
+        }, (t: Todo) => t.id + t.title)
+      }.width('100%').padding(12)
+    }.width('100%').height('100%')
+  }
+
+  private weekDates(): number[] {
+    const dates: number[] = [];
+    for (let i = -6; i <= 0; i++) { dates.push(dayStart(dueAtInDays(i))); }
+    return dates;
+  }
+
+  private monthDates(): number[] {
+    const now = new Date();
+    const start = new Date(now.getFullYear(), now.getMonth(), 1);
+    const dates: number[] = [];
+    for (let n = 0; n < start.getDay(); n++) { dates.push(-1); }
+    while (start.getMonth() === now.getMonth()) {
+      dates.push(start.getTime());
+      start.setDate(start.getDate() + 1);
+    }
+    return dates;
+  }
+
+  @Builder
+  charts(week: number[], month: number[]) {
+    Column({ space: 10 }) {
+      Text('近 7 天完成量').fontColor($r('app.color.color_text_primary'))
+      Row({ space: 4 }) {
+        ForEach(week, (count: number, i: number) => {
+          Column({ space: 5 }) {
+            Text(count.toString()).fontSize(12).fontColor($r('app.color.color_text_primary'))
+            Row().height(3 + count * 70 / week.reduce((v: number, n: number) => Math.max(v, n), 1)).width(15).borderRadius(6).backgroundColor('#24917D')
+            Text(i === 6 ? '今' : new Date(this.weekDates()[i]).getDate().toString()).fontSize(12).fontColor($r('app.color.color_text_secondary'))
+          }.layoutWeight(1).backgroundColor(this.chartDay === this.weekDates()[i] ? $r('app.color.color_chip_bg') : Color.Transparent)
+            .borderRadius(10).onClick(() => { this.pickChartDay(this.weekDates()[i]); })
+        }, (n: number, i: number) => i + ':' + n + ':' + week.join(','))
+      }.width('100%').alignItems(VerticalAlign.Bottom)
+      Text('本月完成热力图 · 颜色越深完成越多').fontSize(13).fontColor($r('app.color.color_text_primary'))
+      Flex({ wrap: FlexWrap.Wrap }) {
+        ForEach(['日','一','二','三','四','五','六'], (label: string) => {
+          Text(label).width('14.28%').fontSize(12).textAlign(TextAlign.Center).fontColor($r('app.color.color_text_secondary'))
+        })
+        ForEach(month, (count: number, i: number) => {
+          Column() {
+            if (this.monthDates()[i] > 0) {
+              Text(new Date(this.monthDates()[i]).getDate().toString()).width('100%').height(32).borderRadius(7)
+                .fontSize(12).textAlign(TextAlign.Center).fontColor(count ? Color.White : $r('app.color.color_text_secondary'))
+                .backgroundColor(count > 3 ? '#064A40' : count > 1 ? '#087869' : count ? '#318977' : $r('app.color.color_chip_bg'))
+                .border({ width: this.chartDay === this.monthDates()[i] ? 2 : 0, color: '#E89F35' })
+                .onClick(() => { this.pickChartDay(this.monthDates()[i]); })
+            }
+          }.width('14.28%').padding(2)
+        }, (n: number, i: number) => i + ':' + n)
+      }.width('100%')
+      if (this.chartDay > 0) {
+        Text(this.formatFull(this.chartDay).slice(0,10) + ' · 完成 ' + completionCounts(this.todos,[this.chartDay])[0] + ' 项')
+          .fontSize(14).fontColor($r('app.color.color_primary'))
+        ForEach(this.todos.filter((t: Todo) => t.done && dayStart(t.completedAt) === this.chartDay), (t: Todo) => {
+          Text('✓ ' + t.title).fontSize(13).width('100%').fontColor($r('app.color.color_text_secondary'))
+        })
+      }
+    }.padding(14).width('100%').backgroundColor($r('app.color.color_card_bg')).borderRadius(16)
+  }
+
   @Builder
   statPanel() {
+    Scroll() {
     Column({ space: 12 }) {
       Column({ space: 10 }) {
         this.statRow('全部任务', this.todos.length, $r('app.color.color_primary'))
@@ -3139,11 +3978,19 @@ struct Index {
       .borderRadius(16)
       .backgroundColor($r('app.color.color_card_bg'))
 
-      Blank()
-    }
-    .width('100%')
-    .height('100%')
-    .alignItems(HorizontalAlign.Start)
+      Column({ space: 8 }) {
+        Text('专注 ' + this.spent('') + ' 分钟 · ' + this.sessions.length + ' 轮').fontColor($r('app.color.color_text_primary'))
+        ForEach(this.todos.filter((t: Todo) => !!t.budget), (t: Todo) => {
+          Text(t.title + '  ' + this.spent(t.id) + '/' + t.budget + ' 分钟').fontColor($r('app.color.color_text_secondary')).fontSize(13)
+          Progress({ value: Math.min(this.spent(t.id), t.budget ?? 1), total: t.budget ?? 1 }).width('100%')
+        }, (t: Todo) => t.id + ':' + t.updatedAt + ':' + this.sessions.length)
+        ForEach(this.sessions.slice(0, 20), (s: Session) => {
+          Text(formatTime(s.at) + ' · ' + s.title + ' · ' + s.minutes + ' 分').fontSize(12).fontColor($r('app.color.color_text_secondary'))
+        })
+      }.padding(14).width('100%').borderRadius(16).backgroundColor($r('app.color.color_card_bg'))
+      this.charts(completionCounts(this.todos, this.weekDates()), completionCounts(this.todos, this.monthDates()))
+    }.width('100%')
+    }.width('100%').height('100%')
   }
 
   @Builder
@@ -3202,6 +4049,9 @@ struct Index {
       Row() {
         Row().width('100%').height(46).borderRadius(23)
           .linearGradient({ angle: 115, colors: [['#096B59', 0], ['#13806D', 1]] })
+          .border({ width: 1, color: '#6684EFD4' })
+          .scale({ x: this.sliderPos >= 0 ? 1 + Math.abs(this.sliderPos - Math.round(this.sliderPos)) * 0.35 : (this.navLit ? 1.04 : 1), y: this.navLit ? 0.92 : 1 })
+          .animation({ duration: 140, curve: Curve.EaseOut })
           .shadow({ radius: 8, color: '#33075B49', offsetY: 3 })
       }.width('33.333%').padding({ left: 4, right: 4 })
         .translate({ x: (this.navPosition() * 100).toString() + '%' })
@@ -3219,10 +4069,13 @@ struct Index {
         this.tabBtn('工作台', 2)
       }.width('100%')
     }
-    .width('100%')
+    .width('94%')
     .height(56)
-    .backgroundColor($r('app.color.color_card_bg'))
-    .border({ width: { top: 0.5 }, color: $r('app.color.color_divider') })
+    .backgroundBlurStyle(BlurStyle.Thick)
+    .backgroundColor(this.themeMode === 1 ? '#99162726' : '#99FFFFFF')
+    .borderRadius(28).margin({ bottom: 8 })
+    .shadow({ radius: 14, color: '#2206322A', offsetY: 4 })
+    .border({ width: 1, color: '#80FFFFFF' })
     .clip(true)
     .onTouch((event: TouchEvent) => { this.touchNav(event); })
     .onAreaChange((oldArea: Area, area: Area) => { this.navWidth = Math.max(1, Number(area.width)); })
@@ -3251,6 +4104,11 @@ struct Index {
           .draggable(false)
       }
 
+      if (this.themeBgKind !== 2) {
+        Row().width('100%').height(180).align(Alignment.Top)
+          .radialGradient({ center: [this.currentTab === 0 ? '18%' : (this.currentTab === 1 ? '50%' : '82%'), '0%'], radius: 220,
+            colors: [[this.themeMode ? '#4429B8A0' : '#3375E5C8', 0], ['#0000EFA1', 1]] }).hitTestBehavior(HitTestMode.None)
+      }
       Column() {
         Swiper(this.swiperController) {
           this.pendingPage()
@@ -3288,6 +4146,15 @@ struct Index {
         }
       })
 
+      if (this.notice === '未保存，请先导出任务备份') {
+        Text(this.notice).fontSize(14).fontColor(Color.White).backgroundColor('#B43242').padding(12).margin({ bottom: 78 })
+          .onClick(() => { this.exportData(); })
+      }
+      if (this.cheer) {
+        Text(this.cheer).padding(16).fontSize(17).fontColor('#EEFFE0').backgroundColor('#105C4F').borderRadius(24)
+          .margin({ bottom: 114 }).shadow({ radius: 20, color: '#6634EFC3' }).hitTestBehavior(HitTestMode.None)
+          .transition(TransitionEffect.OPACITY.combine(TransitionEffect.scale({ x: 0.7, y: 0.7 })))
+      }
       if (this.undoVisible) {
         Row({ space: 14 }) {
           Text(`已删除 ${this.lastDeleted.length} 项`)

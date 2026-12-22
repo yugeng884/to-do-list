@@ -1,6 +1,6 @@
 import { preferences } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
-import { Todo, SortMode, normalizeTodo } from '../model/Todo';
+import { CategoryStyle, Removed, Habit, Memo, Session, Todo, SortMode, normalizeTodo } from '../model/Todo';
 
 const STORE_NAME: string = 'todo_list_store_v2';
 const KEY_TODOS: string = 'todos';
@@ -14,6 +14,10 @@ const TAG: string = '[TodoList][Repo]';
 /** 一次性读出的数据快照 */
 export interface Snapshot {
   todos: Todo[];
+  trash?: Removed[];
+  habits?: Habit[];
+  memos?: Memo[];
+  sessions?: Session[];
   sortMode: SortMode;
 }
 
@@ -22,6 +26,8 @@ export interface Snapshot {
  * 以后换关系型数据库，只改这个文件。
  */
 export class TodoRepository {
+  private writes: Promise<void> = Promise.resolve();
+  private blocked: boolean = false;
   private prefs: preferences.Preferences | null = null;
 
   async init(context: common.UIAbilityContext): Promise<void> {
@@ -40,6 +46,12 @@ export class TodoRepository {
       return empty;
     }
     try {
+      const stored = await this.prefs.get('workspace_v3', '') as string;
+      if (stored) {
+        const data = JSON.parse(stored) as Snapshot;
+        data.todos = data.todos.map((t: Todo) => normalizeTodo(t));
+        return data;
+      }
       const rawTodos: string = await this.prefs.get(KEY_TODOS, '[]') as string;
       const rawMode: number = await this.prefs.get(KEY_SORT_MODE, 0) as number;
       const parsed: Todo[] = JSON.parse(rawTodos) as Todo[];
@@ -49,6 +61,7 @@ export class TodoRepository {
         sortMode: rawMode === 1 ? SortMode.Manual : SortMode.Auto
       };
     } catch (e) {
+      this.blocked = true;
       console.error(`${TAG} 读取数据失败: ${JSON.stringify(e)}`);
       return empty;
     }
@@ -138,16 +151,32 @@ export class TodoRepository {
       console.error(`${TAG} 保存背景失败: ${JSON.stringify(e)}`);
     }
   }
-  async save(snapshot: Snapshot): Promise<void> {
-    if (this.prefs === null) {
-      return;
-    }
+  async loadStyles(): Promise<CategoryStyle[]> {
+    if (!this.prefs) { return []; }
     try {
-      await this.prefs.put(KEY_TODOS, JSON.stringify(snapshot.todos));
-      await this.prefs.put(KEY_SORT_MODE, snapshot.sortMode as number);
+      return JSON.parse(await this.prefs.get('category_styles', '[]') as string) as CategoryStyle[];
+    } catch (e) { return []; }
+  }
+
+  async saveStyles(styles: CategoryStyle[]): Promise<void> {
+    if (!this.prefs) { throw new Error('No storage'); }
+    try {
+      await this.prefs.put('category_styles', JSON.stringify(styles));
       await this.prefs.flush();
-    } catch (e) {
-      console.error(`${TAG} 保存失败: ${JSON.stringify(e)}`);
-    }
+    } catch (e) { throw new Error('Failed to store category styles'); }
+  }
+
+  async save(snapshot: Snapshot): Promise<void> {
+    const db = this.prefs;
+    if (!db || this.blocked) { throw new Error('数据未就绪，请导出后重试'); }
+    const raw = JSON.stringify(snapshot);
+    const job = this.writes.then(async () => {
+      try {
+        await db.put('workspace_v3', raw);
+        await db.flush();
+      } catch (e) { throw new Error('保存失败，请导出备份'); }
+    });
+    this.writes = job.catch(() => {});
+    return job;
   }
 }
