@@ -1,0 +1,31 @@
+{
+  "color": [
+    { "name": "start_window_background", "value": "#0D1919" },
+    { "name": "color_page_bg", "value": "#0D1919" },
+    { "name": "color_card_bg", "value": "#172827" },
+    { "name": "color_input_bg", "value": "#172827" },
+    { "name": "color_text_primary", "value": "#ECF7F3" },
+    { "name": "color_text_secondary", "value": "#B2C9C4" },
+    { "name": "color_text_tertiary", "value": "#9DB6AF" },
+    { "name": "color_text_done", "value": "#9DB6AF" },
+    { "name": "color_divider", "value": "#304643" },
+    { "name": "color_primary", "value": "#24917D" },
+    { "name": "color_danger", "value": "#FF8086" },
+    { "name": "color_chip_bg", "value": "#233B38" },
+    { "name": "color_chip_active_bg", "value": "#146C60" },
+    { "name": "color_shadow", "value": "#48000000" },
+    { "name": "color_priority_high", "value": "#FF9294" },
+    { "name": "color_priority_medium", "value": "#FFCA79" },
+    { "name": "color_priority_low", "value": "#78DBAD" },
+    { "name": "color_cat_daily", "value": "#30D158" },
+    { "name": "color_cat_study", "value": "#3D7BFF" },
+    { "name": "color_cat_work", "value": "#FFB340" },
+    { "name": "color_cat_other", "value": "#9C9CA5" },
+    { "name": "color_cat_health", "value": "#FF6961" },
+    { "name": "color_cat_money", "value": "#E0BC4A" },
+    { "name": "color_cat_shopping", "value": "#BF7BE8" },
+    { "name": "color_cat_family", "value": "#FF6482" },
+    { "name": "color_cat_fun", "value": "#5AC8FA" },
+    { "name": "color_cat_travel", "value": "#C7A97A" }
+  ]
+}

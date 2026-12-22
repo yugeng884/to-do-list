@@ -1,0 +1,20 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "待办清单主模块"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "待办清单"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "待办清单"
+    },
+    {
+      "name": "vibrate_reason",
+      "value": "点击按钮时提供轻微触感反馈"
+    }
+  ]
+}
